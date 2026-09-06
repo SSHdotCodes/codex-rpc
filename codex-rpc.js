@@ -2,8 +2,8 @@
 /**
  * codex-rpc — Discord Rich Presence for the OpenAI Codex CLI / Desktop.
  *
- * Shows a generic "Playing Codex" presence with private mode on by default.
- * Opt out to tail ~/.codex/sessions and show a cute animation per state.
+ * Shows live Codex animations and usage with private mode on by default.
+ * Project names, paths, and custom details are hidden unless you opt out.
  *
  * Zero dependencies. Node >= 18.
  *
@@ -56,7 +56,7 @@ const DEFAULT_APP_ID = '1522026697908813864';
 
 const DEFAULTS = {
   clientId: process.env.CODEX_RPC_CLIENT_ID || DEFAULT_APP_ID,
-  privateMode: true,      // only an explicit false allows session details
+  privateMode: true,      // hide project names/paths and custom details
   // The "Playing X" line is the Discord *application* name, not this — this is
   // the card's second line. Leave empty so it shows the project + model; the
   // status headline reads "Playing Codex" once the app is named "Codex".
@@ -404,7 +404,7 @@ class SessionWatcher {
     for (const f of top) {
       if (!this.tails.has(f.path)) {
         this.tails.set(f.path, new Tailer(f.path, this.onEvent));
-        if (!initial) log(`session → ${path.basename(f.path)}`);
+        if (!initial && this.cfg.privateMode === false) log(`session → ${path.basename(f.path)}`);
       }
     }
   }
@@ -589,23 +589,11 @@ class DiscordRPC {
 function log(...a) { console.log(new Date().toTimeString().slice(0, 8), ...a); }
 
 function activityFor(cfg, state, meta, startedAt, totalTokens) {
-  // Build private presence from an allowlist. Never derive text, images, or
-  // timestamps from session data, even for demo/set or legacy configurations.
-  if (cfg.privateMode !== false) {
-    const act = {
-      type: 0,
-      state: '🔒 Private mode',
-      assets: {
-        large_image: cfg.assetBase ? `${cfg.assetBase}/codex.png?v=${cfg.assetVersion}` : 'codex',
-        large_text: 'Codex',
-      },
-    };
-    const btns = (cfg.buttons || []).filter(b => b && b.label && b.url).slice(0, 2);
-    if (btns.length) act.buttons = btns;
-    return act;
-  }
+  const privateMode = cfg.privateMode !== false;
   const s = STATES[state];
-  const project = meta && meta.cwd ? path.basename(meta.cwd) : null;
+  // Redact the subject of the session in both the card and hover tooltip.
+  // Generic activity, animations, model, usage, and elapsed time remain live.
+  const project = !privateMode && meta && meta.cwd ? path.basename(meta.cwd) : null;
   const img = STATE_IMAGE[state] || state;
   const large = cfg.assets[state] ||
     (cfg.assetBase ? `${cfg.assetBase}/${img}.gif?v=${cfg.assetVersion}` : img);
@@ -614,7 +602,7 @@ function activityFor(cfg, state, meta, startedAt, totalTokens) {
   // details = second line on the card: "<cfg.details> · <project> · <model>",
   // any part optional. The "Playing Codex" headline is the app name, separate.
   const parts = [];
-  if (cfg.details) parts.push(cfg.details);
+  if (!privateMode && cfg.details) parts.push(cfg.details);
   if (project) parts.push(project);
   if (cfg.showModel && meta && meta.model) parts.push(meta.model);
   const details = parts.join(' · ');
@@ -675,10 +663,6 @@ function runStart(cfg, dry) {
     fs.writeFileSync(PID_PATH, `${process.pid}\n`);
     process.on('exit', () => removeTrackedPid(process.pid));
   }
-  if (cfg.privateMode !== false) {
-    runPrivate(cfg, dry);
-    return;
-  }
   const sessionsRoot = path.join(cfg.codexHome, 'sessions');
   const presence = new Presence(cfg);
   const watcher = new SessionWatcher(cfg, (res, m) => presence.onEvent(res, m));
@@ -734,12 +718,13 @@ function runStart(cfg, dry) {
     const key = JSON.stringify(act);
     if (key !== lastSent) {
       lastSent = key;
-      log(`state → ${state}  ${act.state}${presence.meta.cwd ? '  (' + path.basename(presence.meta.cwd) + ')' : ''}`);
+      log(`state → ${state}  ${act.state}${cfg.privateMode === false && presence.meta.cwd ? '  (' + path.basename(presence.meta.cwd) + ')' : ''}`);
       if (rpc) rpc.setActivity(act);
     }
   };
   tick();
   setInterval(tick, cfg.updateEverySec * 1000);
+  if (rpc) rpc.onready = () => { if (hidden) rpc.clearActivity(); };
 
   const bye = () => {
     if (rpc) rpc.clearActivity();
@@ -748,44 +733,7 @@ function runStart(cfg, dry) {
   };
   process.on('SIGINT', bye);
   process.on('SIGTERM', bye);   // launchd stops us with SIGTERM
-  log(`watching ${sessionsRoot}${dry ? '  (dry run, no Discord)' : ''}`);
-}
-
-function runPrivate(cfg, dry) {
-  const rpc = dry ? null : new DiscordRPC(cfg.clientId);
-  const act = activityFor(cfg);
-  let visible;
-  const show = (running) => {
-    if (running === visible) return;
-    visible = running;
-    if (rpc) {
-      if (visible) rpc.setActivity(act);
-      else rpc.clearActivity();
-    }
-  };
-  if (cfg.clearWhenQuit) {
-    const check = () => checkCodexRunning(show);
-    check();
-    setInterval(check, 30000);
-  } else {
-    show(true);
-  }
-  if (rpc) {
-    rpc.onready = () => {
-      if (visible === false) rpc.clearActivity();
-    };
-    rpc.connect();
-  }
-  // Keep dry runs alive too, without watching or scanning any session logs.
-  if (dry && !cfg.clearWhenQuit) setInterval(() => {}, 30000);
-  const bye = () => {
-    if (rpc) rpc.clearActivity();
-    if (!dry) removeTrackedPid(process.pid);
-    setTimeout(() => process.exit(0), 300);
-  };
-  process.on('SIGINT', bye);
-  process.on('SIGTERM', bye);
-  log(`private mode — session details hidden${dry ? '  (dry run, no Discord)' : ''}`);
+  log(`watching ${cfg.privateMode !== false ? 'Codex sessions (private mode: project details hidden)' : sessionsRoot}${dry ? '  (dry run, no Discord)' : ''}`);
 }
 
 // ---------------------------------------------------------------- daemon
@@ -1033,12 +981,6 @@ function runSet(cfg, argv) {
 
 function runStatus(cfg, argv) {
   const follow = argv.includes('--follow');
-  if (cfg.privateMode !== false) {
-    const report = () => console.log('🔒 Private mode — session details hidden');
-    report();
-    if (follow) setInterval(report, 5000);
-    return;
-  }
   const presence = new Presence(cfg);
   const watcher = new SessionWatcher(cfg, (res, m) => presence.onEvent(res, m));
   watcher.rescan(true);
@@ -1046,9 +988,10 @@ function runStatus(cfg, argv) {
     const state = presence.current();
     const files = watcher.tailedFiles();
     console.log(`${state}  ${STATES[state].text}` +
-      (presence.meta.cwd ? `  project=${path.basename(presence.meta.cwd)}` : '') +
+      (cfg.privateMode === false && presence.meta.cwd ? `  project=${path.basename(presence.meta.cwd)}` : '') +
       `  live-session-tokens=${fmtTokens(watcher.liveTokens())}` +
-      (files.length ? `  tailing=${files.map(f => path.basename(f)).join(', ')}` : '  (no sessions found)'));
+      (cfg.privateMode !== false ? '  (private mode: project details hidden)' :
+        files.length ? `  tailing=${files.map(f => path.basename(f)).join(', ')}` : '  (no sessions found)'));
   };
   if (!follow) { report(); process.exit(0); }
   watcher.start();
@@ -1076,7 +1019,7 @@ function runDoctor(cfg) {
     ok(socks.length > 0, 'discord ipc socket', socks[0] || 'not found — is the Discord app running?');
   }
   ok(!!cfg.clientId, 'client id configured', cfg.clientId ? cfg.clientId : `run: codex-rpc setup --client-id <id>`);
-  console.log(`\nprivate mode: ${cfg.privateMode !== false ? 'on — session details hidden' : 'off — session details shared with Discord'}`);
+  console.log(`\nprivate mode: ${cfg.privateMode !== false ? 'on — project details hidden; animations and usage visible' : 'off — project details shared with Discord'}`);
   console.log('\nasset keys expected on your Discord app (Rich Presence → Art Assets):');
   console.log('  ' + Object.keys(STATES).join(', ') + (cfg.smallImage ? `, ${cfg.smallImage}` : ''));
 }
@@ -1124,8 +1067,8 @@ function main() {
       console.log('usage: codex-rpc [start|run|stop|uninstall|logs|demo|set <state>|status|doctor|setup|clear]');
       console.log('  codex-rpc            start in the background (auto-starts at login on macOS/Windows)');
       console.log('  codex-rpc run --dry  foreground, log states without Discord');
-      console.log('  codex-rpc --private     hide session details (default; saved for background runs)');
-      console.log('  codex-rpc --no-private  share session details (saved for background runs)');
+      console.log('  codex-rpc --private     hide project details; keep animations and usage (default; saved)');
+      console.log('  codex-rpc --no-private  also share project details (saved for background runs)');
       console.log('  run/demo/set/status accept --private or --no-private for that invocation');
       console.log('  codex-rpc setup --private  save private mode without starting the daemon');
       break;

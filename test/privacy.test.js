@@ -25,8 +25,14 @@ function cli(t, args, config, platform = 'linux', existingPid = 0) {
   const sessions = path.join(home, '.codex', 'sessions');
   const day = path.join(sessions, '2026', '09', '05');
   fs.mkdirSync(day, { recursive: true });
-  const timestamp = new Date().toISOString();
-  fs.writeFileSync(path.join(day, `rollout-${secret}.jsonl`), [
+  let now = Date.now();
+  class ClockDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return now; }
+  }
+  const timestamp = new ClockDate().toISOString();
+  const rollout = path.join(day, `rollout-${secret}.jsonl`);
+  fs.writeFileSync(rollout, [
     { type: 'session_meta', timestamp, payload: { cwd: `/work/${secret}`, timestamp } },
     { type: 'turn_context', timestamp, payload: { model: 'secret-model' } },
     { type: 'event_msg', timestamp, payload: { type: 'task_started' } },
@@ -92,7 +98,7 @@ function cli(t, args, config, platform = 'linux', existingPid = 0) {
     os: { homedir: () => home }, child_process: mockedChild }[name] || require(name));
   requireMock.main = module;
   const context = vm.createContext({
-    require: requireMock, module, __filename: script, process: proc, Buffer,
+    require: requireMock, module, __filename: script, process: proc, Buffer, Date: ClockDate,
     console: { log: (...a) => logs.push(a.join(' ')), error: (...a) => logs.push(a.join(' ')),
       warn: (...a) => logs.push(a.join(' ')) },
     setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
@@ -113,18 +119,21 @@ function cli(t, args, config, platform = 'linux', existingPid = 0) {
   };
   return { context, home, configPath, logs, reads, intervals, timeouts, commands,
     proc, sockets, ready, setRunning: value => { running = value; },
+    advance: ms => { now += ms; },
+    append: event => fs.appendFileSync(rollout,
+      JSON.stringify({ timestamp: new ClockDate().toISOString(), ...event }) + '\n'),
     sessionReads: () => reads.filter(p => p.startsWith(sessions)),
     activities: () => sockets.flatMap(s => s.frames).filter(f => f.cmd === 'SET_ACTIVITY'),
   };
 }
 
 function assertPrivate(activity) {
-  assert.deepEqual(Object.keys(activity).sort(), ['assets', 'buttons', 'state', 'type']);
-  assert.equal(activity.state, '🔒 Private mode');
-  assert.deepEqual(Object.keys(activity.assets).sort(), ['large_image', 'large_text']);
-  assert.equal(activity.assets.large_text, 'Codex');
-  assert.match(activity.assets.large_image, /\/codex\.png\?v=2$/);
-  assert.doesNotMatch(JSON.stringify(activity), /private-project|secret-model|tokens|33%|Thinking|timestamps/);
+  assert.doesNotMatch(JSON.stringify(activity), /private-project|demo-project|secret-custom-details/);
+  assert.match(activity.assets.large_image, /\/(thinking|coding|sleeping)\.gif\?v=2$/);
+  assert.equal(activity.assets.small_text, 'Codex CLI');
+  assert.match(activity.assets.large_text, /^Codex /);
+  assert.notEqual(activity.state, '🔒 Private mode');
+  assert.ok(activity.timestamps.start > 0);
 }
 
 test('new, legacy, malformed, and non-boolean configurations default to private', t => {
@@ -132,21 +141,29 @@ test('new, legacy, malformed, and non-boolean configurations default to private'
     ...[null, 0, '', 'false'].map(privateMode => ({ privateMode }))]) {
     const app = cli(t, ['run'], config);
     app.ready();
-    assertPrivate(app.activities().at(-1).args.activity);
-    assert.deepEqual(app.sessionReads(), []);
+    const activity = app.activities().at(-1).args.activity;
+    assertPrivate(activity);
+    assert.equal(activity.state, '🧠 Thinking… · 106B tokens');
+    assert.equal(activity.details, 'secret-model');
+    assert.equal(activity.assets.large_text, 'Codex is pondering • 33% of 5h limit used');
+    assert.ok(app.sessionReads().length > 0, 'live animations and tokens need local session detection');
     assert.doesNotMatch(app.logs.join('\n'), new RegExp(secret));
   }
 });
 
-test('private payload is identical for every task state and ignores sensitive custom details', t => {
+test('every state keeps its animation and metrics while project and custom details are redacted', t => {
   const app = cli(t, ['help']);
-  const payloads = JSON.parse(vm.runInContext(`JSON.stringify(Object.keys(STATES).map((state, i) =>
-    activityFor({ ...DEFAULTS, details: '${secret}', smallImage: 'secret-small-image',
-      assets: { [state]: 'secret-state-image' }, showTokens: true, showModel: true }, state,
-      { cwd: '/work/${secret}', model: 'secret-model', limitPct: 33 }, Date.now() + i * 1000, 106000000000)))`, app.context));
-  for (const payload of payloads) {
-    assertPrivate(payload);
-    assert.deepEqual(payload, payloads[0]);
+  const pairs = JSON.parse(vm.runInContext(`JSON.stringify(Object.keys(STATES).map((state, i) =>
+    [true, false].map(privateMode => activityFor({ ...DEFAULTS, privateMode, details: 'secret-custom-details' }, state,
+      { cwd: '/work/${secret}', model: 'secret-model', limitPct: 33,
+        title: '${secret}', prompt: '${secret}' }, Date.now() + i * 1000, 106000000000))))`, app.context));
+  for (const [privateActivity, publicActivity] of pairs) {
+    assertPrivate(privateActivity);
+    assert.equal(privateActivity.details, 'secret-model');
+    assert.equal(publicActivity.details, `secret-custom-details · ${secret} · secret-model`);
+    publicActivity.details = 'secret-model';
+    publicActivity.assets.large_text = publicActivity.assets.large_text.replace(` • ${secret}`, '');
+    assert.deepEqual(privateActivity, publicActivity, 'only subject-related text should change');
   }
 });
 
@@ -169,7 +186,6 @@ test('private flag overrides an opted-out config and the last privacy flag wins'
     const app = cli(t, args, { privateMode: false });
     app.ready();
     assertPrivate(app.activities().at(-1).args.activity);
-    assert.deepEqual(app.sessionReads(), []);
     assert.equal(JSON.parse(fs.readFileSync(app.configPath)).privateMode, false,
       'foreground flags must not change saved preferences');
   }
@@ -178,13 +194,15 @@ test('private flag overrides an opted-out config and the last privacy flag wins'
   assert.match(app.activities().at(-1).args.activity.details, new RegExp(secret));
 });
 
-test('default dry run and status never scan or print session data', t => {
+test('default dry run and status report live state and tokens without project details', t => {
   for (const args of [['run', '--dry'], ['status'], ['status', '--follow']]) {
     const app = cli(t, args);
-    assert.deepEqual(app.sessionReads(), []);
+    assert.ok(app.sessionReads().length > 0);
     assert.equal(app.sockets.length, 0);
-    assert.match(app.logs.join('\n'), /session details hidden/);
-    assert.doesNotMatch(app.logs.join('\n'), /private-project|106B|thinking/);
+    assert.match(app.logs.join('\n'), /project details hidden/);
+    assert.match(app.logs.join('\n'), /106B/);
+    assert.match(app.logs.join('\n'), /thinking/);
+    assert.doesNotMatch(app.logs.join('\n'), /private-project/);
   }
   const app = cli(t, ['status', '--no-private']);
   assert.match(app.logs.join('\n'), new RegExp(secret));
@@ -244,7 +262,7 @@ test('setup persists privacy and preserves unrelated configuration', t => {
   }
 });
 
-test('reconnect and shutdown only restore generic activity or clear it', t => {
+test('reconnect restores live activity without project details and shutdown clears it', t => {
   const app = cli(t, ['run']);
   const first = app.ready();
   first.emit('close');
@@ -256,13 +274,16 @@ test('reconnect and shutdown only restore generic activity or clear it', t => {
   assert.equal(fs.existsSync(path.join(app.home, '.codex-rpc.pid')), false);
 });
 
-test('clearWhenQuit works in private mode without consulting task state', t => {
+test('clearWhenQuit hides idle presence and stays hidden after reconnect in private mode', t => {
   const app = cli(t, ['run'], { clearWhenQuit: true });
   app.ready();
   assertPrivate(app.activities().at(-1).args.activity);
   const probe = app.intervals.find(i => i.ms === 30000);
+  const tick = app.intervals.filter(i => i.ms === 5000).at(-1);
   app.setRunning(false);
+  app.advance(301000);
   probe.fn();
+  tick.fn();
   assert.equal(app.activities().at(-1).args.activity, undefined);
   app.sockets.at(-1).emit('close');
   app.timeouts.find(i => i.ms === 2000).fn();
@@ -270,6 +291,51 @@ test('clearWhenQuit works in private mode without consulting task state', t => {
   assert.equal(app.activities().at(-1).args.activity, undefined);
   app.setRunning(true);
   probe.fn();
+  tick.fn();
   assertPrivate(app.activities().at(-1).args.activity);
-  assert.deepEqual(app.sessionReads(), []);
+});
+
+test('live events change thinking, working, completion, sleeping, and token totals in private mode', t => {
+  const app = cli(t, ['run']);
+  app.ready();
+  const poll = app.intervals.find(i => i.ms === 900);
+  const tick = app.intervals.filter(i => i.ms === 5000).at(-1);
+  const activity = () => app.activities().at(-1).args.activity;
+  assert.equal(activity().state, '🧠 Thinking… · 106B tokens');
+  app.advance(1000);
+  app.append({ type: 'response_item', payload: { type: 'function_call', name: 'apply_patch',
+    call_id: 'edit', arguments: `edit /work/${secret}/file.js` } });
+  poll.fn(); tick.fn();
+  assert.equal(activity().state, '⌨️ Writing code · 106B tokens');
+  assert.match(activity().assets.large_image, /coding\.gif/);
+  app.advance(1000);
+  app.append({ type: 'event_msg', payload: { type: 'token_count',
+    info: { total_token_usage: { total_tokens: 107000000000 } } } });
+  poll.fn(); tick.fn();
+  assert.equal(activity().state, '⌨️ Writing code · 107B tokens');
+  app.advance(1000);
+  app.append({ type: 'response_item', payload: { type: 'reasoning', text: secret } });
+  poll.fn(); tick.fn();
+  assert.match(activity().assets.large_image, /thinking\.gif/);
+  app.advance(1000);
+  app.append({ type: 'event_msg', payload: { type: 'task_complete' } });
+  poll.fn(); tick.fn();
+  assert.equal(activity().state, '✅ Task complete! · 107B tokens');
+  assert.match(activity().assets.large_image, /sleeping\.gif/);
+  app.advance(181000);
+  tick.fn();
+  assert.equal(activity().state, '😴 Sleeping · 107B tokens');
+  for (const frame of app.activities()) assertPrivate(frame.args.activity);
+});
+
+test('display preferences still work in private mode', t => {
+  const app = cli(t, ['run'], { showTokens: false, showModel: false, smallImage: '',
+    details: 'secret-custom-details', assets: { thinking: 'custom-thinking' } });
+  app.ready();
+  const activity = app.activities().at(-1).args.activity;
+  assert.equal(activity.state, '🧠 Thinking…');
+  assert.equal(activity.details, undefined);
+  assert.equal(activity.assets.small_image, undefined);
+  assert.equal(activity.assets.large_image, 'custom-thinking');
+  assert.doesNotMatch(JSON.stringify(activity), /private-project|secret-custom-details/);
 });

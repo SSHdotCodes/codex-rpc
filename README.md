@@ -3,9 +3,10 @@
 **[codex-rpc.ssh.codes](https://codex-rpc.ssh.codes)** · Discord Rich Presence
 for the **OpenAI Codex CLI / Desktop** — like
 [claude-rpc](https://claude-rpc.com) but for Codex. Your Discord profile shows
-**"Playing Codex"** with **private mode enabled by default**: a fixed Codex
-icon, a "🔒 Private mode" label, and "Get Codex RPC" / "GitHub" buttons.
-No running-task information is shown, including in image hover tooltips.
+**"Playing Codex"** with live animations, thinking/working/sleeping states,
+your active model, lifetime token count, and "Get Codex RPC" / "GitHub" buttons.
+**Private mode is enabled by default**: project names, paths, and custom
+details stay hidden on both the card and image hover tooltips.
 
 ```sh
 npx -y github:SSHdotCodes/codex-rpc
@@ -27,39 +28,44 @@ npx -y github:SSHdotCodes/codex-rpc
 ```
 
 Zero dependencies, single file, Node ≥ 18. Works with both the CLI and the
-desktop app — no hooks or wrappers. Private mode does not read Codex's session
-logs. If you opt out, it tails `~/.codex/sessions/**/rollout-*.jsonl` locally
-and sends the resulting presence details to Discord.
+desktop app — no hooks or wrappers. It tails
+`~/.codex/sessions/**/rollout-*.jsonl` locally to detect activity and count
+tokens, then sends the resulting presence to Discord with project details
+removed when private mode is on.
 
 ## Private mode
 
-Private mode hides task states, project names/paths, the active model, token
-counts, rate-limit usage, and session timing. The image stays fixed across
-running, completed, and idle tasks. It also overrides custom `details`,
-per-state images, `smallImage`, `showModel`, and `showTokens`, so old settings
-cannot accidentally expose a session. Your configured buttons remain visible.
+Private mode hides **what the session is about**: project names/paths and
+custom `details` text. It removes the project from both the card's details
+line and the image hover tooltip. For example,
+`Codex is pondering • my-private-project • 33% of 5h limit used` becomes
+`Codex is pondering • 33% of 5h limit used`.
+
+Animations still change when Codex thinks, works, or sleeps. Generic activity
+labels, lifetime token totals, the active model, rate-limit usage, elapsed
+time, and buttons remain visible. Your `assets`, `smallImage`, `showModel`,
+and `showTokens` preferences still apply.
 Existing configs without a `privateMode` setting become private after updating
 and restarting; only the JSON boolean `false` opts out.
 
 ```sh
 codex-rpc --private     # save private mode and restart the background agent
-codex-rpc --no-private  # explicitly opt into detailed presence and restart
+codex-rpc --no-private  # also share project/custom details and restart
 ```
 
 These settings persist across login and updates. You can also set
 `"privateMode": true` or `"privateMode": false` in `~/.codex-rpc.json`, then
 restart with `codex-rpc`. Foreground commands accept the same flags for that
 invocation only, for example `codex-rpc run --no-private` or
-`codex-rpc demo --no-private`. `status` also hides session information by
-default; use `codex-rpc status --no-private` to inspect it locally.
+`codex-rpc demo --no-private`. `status` shows the live state and token count,
+while hiding project/log names by default; use `codex-rpc status --no-private`
+to include them locally.
 
-The generic card still shows that you have Codex RPC enabled. To remove the
-card entirely, use `codex-rpc stop`.
+To remove the card entirely, use `codex-rpc stop`.
 
-## States (private mode off)
+## States
 
-The following task details and animations are shared only after opting out
-of private mode.
+These generic activity labels and animations remain available in private mode.
 
 | state | shown as | animation | triggered by |
 |---|---|---|---|
@@ -120,15 +126,15 @@ codex-rpc             # start in the background (auto-starts at login)
 codex-rpc stop        # stop it            codex-rpc uninstall  # remove agent
 codex-rpc logs        # tail the daemon log
 codex-rpc run         # run in the foreground instead (--dry: no Discord)
-codex-rpc demo --no-private        # cycle all states every 12s
-codex-rpc set success --no-private # hold one state manually
-codex-rpc status      # print privacy status (--no-private for detected state)
+codex-rpc demo        # cycle all states every 12s
+codex-rpc set success # hold one state manually
+codex-rpc status      # print live state/tokens (--no-private includes project)
 codex-rpc doctor      # sanity-check: node, sessions dir, Discord socket, config
 codex-rpc clear       # wipe the presence
 ```
 
-With private mode off, the details line shows the **active model** (from the
-live session). Both modes carry two **buttons** — "Get Codex RPC" and "GitHub" (Discord
+The details line shows the **active model** (from the live session). Both modes
+carry two **buttons** — "Get Codex RPC" and "GitHub" (Discord
 never shows you your own buttons; ask a friend or use a second account).
 Both are configurable (`showModel`, `buttons` in `~/.codex-rpc.json`).
 
@@ -181,16 +187,16 @@ launchctl load ~/Library/LaunchAgents/codes.ssh.codex-rpc.plist
 
 ## How detection works
 
-Codex appends every session event to a rollout JSONL file. Private mode skips
-session detection and lifetime token scans entirely. With private mode off,
-codex-rpc finds the newest logs (rescanning every 5s, so new sessions are picked up automatically),
-tails it, and classifies each event — reasoning → thinking, `apply_patch` →
+Codex appends every session event to a rollout JSONL file. In both modes,
+codex-rpc finds the newest logs (rescanning every 5s, so new sessions are
+picked up automatically), tails them, and classifies each event — reasoning → thinking, `apply_patch` →
 coding, `exec_command` by its command string, `task_complete` → success, etc.
 Heartbeat events (token counts, streamed messages) keep the current state
 alive; silence rolls over to 😴 after `sleepAfterSec`.
 
 Run `npm test` to check privacy defaults, config persistence, Discord payloads,
-and session-log access using isolated fixtures and a simulated Discord socket.
+live animations, and token updates using isolated fixtures and a simulated
+Discord socket.
 
 The animation sources (1024×1024 15s loop MP4s + the renderer that made them)
 live in `~/codex-animations/` — re-render with `python3 render.py all`, then
