@@ -3,9 +3,9 @@
 **[codex-rpc.ssh.codes](https://codex-rpc.ssh.codes)** · Discord Rich Presence
 for the **OpenAI Codex CLI / Desktop** — like
 [claude-rpc](https://claude-rpc.com) but for Codex. Your Discord profile shows
-**"Playing Codex"** with a cute animated Codex mascot that changes based on
-what Codex is actually doing right now, your active model, lifetime token
-count, and "Get Codex RPC" / "GitHub" buttons.
+**"Playing Codex"** with **private mode enabled by default**: a fixed Codex
+icon, a "🔒 Private mode" label, and "Get Codex RPC" / "GitHub" buttons.
+No running-task information is shown, including in image hover tooltips.
 
 ```sh
 npx -y github:SSHdotCodes/codex-rpc
@@ -26,11 +26,40 @@ If you ran version 1.0.1 on Windows, update once with:
 npx -y github:SSHdotCodes/codex-rpc
 ```
 
-Zero dependencies, single file, Node ≥ 18. It tails Codex's session logs
-(`~/.codex/sessions/**/rollout-*.jsonl`) — no hooks, no wrappers, works with
-both the CLI and the desktop app, and nothing ever leaves your machine.
+Zero dependencies, single file, Node ≥ 18. Works with both the CLI and the
+desktop app — no hooks or wrappers. Private mode does not read Codex's session
+logs. If you opt out, it tails `~/.codex/sessions/**/rollout-*.jsonl` locally
+and sends the resulting presence details to Discord.
 
-## States
+## Private mode
+
+Private mode hides task states, project names/paths, the active model, token
+counts, rate-limit usage, and session timing. The image stays fixed across
+running, completed, and idle tasks. It also overrides custom `details`,
+per-state images, `smallImage`, `showModel`, and `showTokens`, so old settings
+cannot accidentally expose a session. Your configured buttons remain visible.
+Existing configs without a `privateMode` setting become private after updating
+and restarting; only the JSON boolean `false` opts out.
+
+```sh
+codex-rpc --private     # save private mode and restart the background agent
+codex-rpc --no-private  # explicitly opt into detailed presence and restart
+```
+
+These settings persist across login and updates. You can also set
+`"privateMode": true` or `"privateMode": false` in `~/.codex-rpc.json`, then
+restart with `codex-rpc`. Foreground commands accept the same flags for that
+invocation only, for example `codex-rpc run --no-private` or
+`codex-rpc demo --no-private`. `status` also hides session information by
+default; use `codex-rpc status --no-private` to inspect it locally.
+
+The generic card still shows that you have Codex RPC enabled. To remove the
+card entirely, use `codex-rpc stop`.
+
+## States (private mode off)
+
+The following task details and animations are shared only after opting out
+of private mode.
 
 | state | shown as | animation | triggered by |
 |---|---|---|---|
@@ -91,15 +120,15 @@ codex-rpc             # start in the background (auto-starts at login)
 codex-rpc stop        # stop it            codex-rpc uninstall  # remove agent
 codex-rpc logs        # tail the daemon log
 codex-rpc run         # run in the foreground instead (--dry: no Discord)
-codex-rpc demo        # cycle all states every 12s — check your profile!
-codex-rpc set success # hold one state manually
-codex-rpc status      # print the detected state (add --follow to stream)
+codex-rpc demo --no-private        # cycle all states every 12s
+codex-rpc set success --no-private # hold one state manually
+codex-rpc status      # print privacy status (--no-private for detected state)
 codex-rpc doctor      # sanity-check: node, sessions dir, Discord socket, config
 codex-rpc clear       # wipe the presence
 ```
 
-The details line shows the **active model** (from the live session), and the
-presence carries two **buttons** — "Get Codex RPC" and "GitHub" (Discord
+With private mode off, the details line shows the **active model** (from the
+live session). Both modes carry two **buttons** — "Get Codex RPC" and "GitHub" (Discord
 never shows you your own buttons; ask a friend or use a second account).
 Both are configurable (`showModel`, `buttons` in `~/.codex-rpc.json`).
 
@@ -109,14 +138,16 @@ its own.
 
 ### Options / config
 
-Flags: `--client-id`, `--details "<second line>"`, `--codex-home`,
-`--sleep-after <sec>`, `--dry` (no Discord, log states only).
-The card's second line is `details · project · model` (details empty by
-default). The "Playing X" headline is the Discord app name, not `details`.
+Flags: `--private`, `--no-private`, `--client-id`, `--details "<second line>"`,
+`--codex-home`, `--sleep-after <sec>`, `--dry` (no Discord, log output only).
+With private mode off, the card's second line is `details · project · model`
+(details empty by default). The "Playing X" headline is the Discord app name,
+not `details`.
 Persistent config lives in `~/.codex-rpc.json`:
 
 ```json
 {
+  "privateMode": true,
   "clientId": "123456789012345678",
   "details": "",
   "sleepAfterSec": 300,
@@ -150,12 +181,16 @@ launchctl load ~/Library/LaunchAgents/codes.ssh.codex-rpc.plist
 
 ## How detection works
 
-Codex appends every session event to a rollout JSONL file. codex-rpc finds the
-newest one (rescanning every 5s, so new sessions are picked up automatically),
+Codex appends every session event to a rollout JSONL file. Private mode skips
+session detection and lifetime token scans entirely. With private mode off,
+codex-rpc finds the newest logs (rescanning every 5s, so new sessions are picked up automatically),
 tails it, and classifies each event — reasoning → thinking, `apply_patch` →
 coding, `exec_command` by its command string, `task_complete` → success, etc.
 Heartbeat events (token counts, streamed messages) keep the current state
 alive; silence rolls over to 😴 after `sleepAfterSec`.
+
+Run `npm test` to check privacy defaults, config persistence, Discord payloads,
+and session-log access using isolated fixtures and a simulated Discord socket.
 
 The animation sources (1024×1024 15s loop MP4s + the renderer that made them)
 live in `~/codex-animations/` — re-render with `python3 render.py all`, then

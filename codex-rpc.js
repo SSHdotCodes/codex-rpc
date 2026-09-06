@@ -2,8 +2,8 @@
 /**
  * codex-rpc — Discord Rich Presence for the OpenAI Codex CLI / Desktop.
  *
- * Tails ~/.codex/sessions rollout logs, classifies what Codex is doing,
- * and shows "Playing Codex" + a cute animation per state, claude-rpc style.
+ * Shows a generic "Playing Codex" presence with private mode on by default.
+ * Opt out to tail ~/.codex/sessions and show a cute animation per state.
  *
  * Zero dependencies. Node >= 18.
  *
@@ -56,6 +56,7 @@ const DEFAULT_APP_ID = '1522026697908813864';
 
 const DEFAULTS = {
   clientId: process.env.CODEX_RPC_CLIENT_ID || DEFAULT_APP_ID,
+  privateMode: true,      // only an explicit false allows session details
   // The "Playing X" line is the Discord *application* name, not this — this is
   // the card's second line. Leave empty so it shows the project + model; the
   // status headline reads "Playing Codex" once the app is named "Codex".
@@ -107,7 +108,17 @@ function loadConfig(argv) {
   if (home) cfg.codexHome = home;
   const sleep = take('--sleep-after');
   if (sleep) cfg.sleepAfterSec = Number(sleep);
+  for (const arg of argv) {
+    if (arg === '--private') cfg.privateMode = true;
+    if (arg === '--no-private') cfg.privateMode = false;
+  }
   return cfg;
+}
+
+function saveConfig(changes) {
+  let existing = {};
+  try { existing = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); } catch { /* new */ }
+  fs.writeFileSync(CONFIG_PATH, JSON.stringify({ ...existing, ...changes }, null, 2) + '\n');
 }
 
 // ---------------------------------------------------------------- classifier
@@ -578,6 +589,21 @@ class DiscordRPC {
 function log(...a) { console.log(new Date().toTimeString().slice(0, 8), ...a); }
 
 function activityFor(cfg, state, meta, startedAt, totalTokens) {
+  // Build private presence from an allowlist. Never derive text, images, or
+  // timestamps from session data, even for demo/set or legacy configurations.
+  if (cfg.privateMode !== false) {
+    const act = {
+      type: 0,
+      state: '🔒 Private mode',
+      assets: {
+        large_image: cfg.assetBase ? `${cfg.assetBase}/codex.png?v=${cfg.assetVersion}` : 'codex',
+        large_text: 'Codex',
+      },
+    };
+    const btns = (cfg.buttons || []).filter(b => b && b.label && b.url).slice(0, 2);
+    if (btns.length) act.buttons = btns;
+    return act;
+  }
   const s = STATES[state];
   const project = meta && meta.cwd ? path.basename(meta.cwd) : null;
   const img = STATE_IMAGE[state] || state;
@@ -649,6 +675,10 @@ function runStart(cfg, dry) {
     fs.writeFileSync(PID_PATH, `${process.pid}\n`);
     process.on('exit', () => removeTrackedPid(process.pid));
   }
+  if (cfg.privateMode !== false) {
+    runPrivate(cfg, dry);
+    return;
+  }
   const sessionsRoot = path.join(cfg.codexHome, 'sessions');
   const presence = new Presence(cfg);
   const watcher = new SessionWatcher(cfg, (res, m) => presence.onEvent(res, m));
@@ -719,6 +749,43 @@ function runStart(cfg, dry) {
   process.on('SIGINT', bye);
   process.on('SIGTERM', bye);   // launchd stops us with SIGTERM
   log(`watching ${sessionsRoot}${dry ? '  (dry run, no Discord)' : ''}`);
+}
+
+function runPrivate(cfg, dry) {
+  const rpc = dry ? null : new DiscordRPC(cfg.clientId);
+  const act = activityFor(cfg);
+  let visible;
+  const show = (running) => {
+    if (running === visible) return;
+    visible = running;
+    if (rpc) {
+      if (visible) rpc.setActivity(act);
+      else rpc.clearActivity();
+    }
+  };
+  if (cfg.clearWhenQuit) {
+    const check = () => checkCodexRunning(show);
+    check();
+    setInterval(check, 30000);
+  } else {
+    show(true);
+  }
+  if (rpc) {
+    rpc.onready = () => {
+      if (visible === false) rpc.clearActivity();
+    };
+    rpc.connect();
+  }
+  // Keep dry runs alive too, without watching or scanning any session logs.
+  if (dry && !cfg.clearWhenQuit) setInterval(() => {}, 30000);
+  const bye = () => {
+    if (rpc) rpc.clearActivity();
+    if (!dry) removeTrackedPid(process.pid);
+    setTimeout(() => process.exit(0), 300);
+  };
+  process.on('SIGINT', bye);
+  process.on('SIGTERM', bye);
+  log(`private mode — session details hidden${dry ? '  (dry run, no Discord)' : ''}`);
 }
 
 // ---------------------------------------------------------------- daemon
@@ -842,10 +909,16 @@ function launchctl(args) {
 }
 
 /** Default command: run in the background with no terminal, starting at login. */
-function runDaemonStart() {
+function runDaemonStart(cfg, argv) {
+  // The background process and login launchers reload the saved config.
+  if (argv.some(a => a === '--private' || a === '--no-private')) {
+    saveConfig({ privateMode: cfg.privateMode });
+  }
   const self = stableScriptPath();
+  // Replacing a foreground/detached daemon must stop its old public presence,
+  // including on Linux. macOS restarts through launchctl below.
+  if (process.platform !== 'darwin') stopTrackedDaemon();
   if (process.platform === 'win32') {
-    stopTrackedDaemon();
     const stopped = stopLegacyWindowsDaemons(self);
     if (stopped) console.log(`   stopped ${stopped} older background instance${stopped === 1 ? '' : 's'}`);
     installWindowsCommand(self);
@@ -960,6 +1033,12 @@ function runSet(cfg, argv) {
 
 function runStatus(cfg, argv) {
   const follow = argv.includes('--follow');
+  if (cfg.privateMode !== false) {
+    const report = () => console.log('🔒 Private mode — session details hidden');
+    report();
+    if (follow) setInterval(report, 5000);
+    return;
+  }
   const presence = new Presence(cfg);
   const watcher = new SessionWatcher(cfg, (res, m) => presence.onEvent(res, m));
   watcher.rescan(true);
@@ -997,6 +1076,7 @@ function runDoctor(cfg) {
     ok(socks.length > 0, 'discord ipc socket', socks[0] || 'not found — is the Discord app running?');
   }
   ok(!!cfg.clientId, 'client id configured', cfg.clientId ? cfg.clientId : `run: codex-rpc setup --client-id <id>`);
+  console.log(`\nprivate mode: ${cfg.privateMode !== false ? 'on — session details hidden' : 'off — session details shared with Discord'}`);
   console.log('\nasset keys expected on your Discord app (Rich Presence → Art Assets):');
   console.log('  ' + Object.keys(STATES).join(', ') + (cfg.smallImage ? `, ${cfg.smallImage}` : ''));
 }
@@ -1006,11 +1086,9 @@ function runSetup(cfg, argv) {
     console.error('usage: codex-rpc setup --client-id <your discord application id>');
     process.exit(1);
   }
-  let existing = {};
-  try { existing = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); } catch { /* new */ }
-  existing.clientId = cfg.clientId;
-  if (cfg.details !== DEFAULTS.details) existing.details = cfg.details;
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(existing, null, 2) + '\n');
+  const changes = { clientId: cfg.clientId, privateMode: cfg.privateMode !== false };
+  if (cfg.details !== DEFAULTS.details) changes.details = cfg.details;
+  saveConfig(changes);
   console.log(`saved ${CONFIG_PATH}`);
   console.log('now run: codex-rpc demo   (to test)   or   codex-rpc   (to go live)');
 }
@@ -1031,7 +1109,7 @@ function main() {
   const cfg = loadConfig(argv);
 
   switch (cmd) {
-    case 'start': runDaemonStart(); break;              // background, no terminal
+    case 'start': runDaemonStart(cfg, argv); break;     // background, no terminal
     case 'run': runStart(cfg, argv.includes('--dry')); break;   // foreground
     case 'stop': runDaemonStop(false); break;
     case 'uninstall': runDaemonStop(true); break;
@@ -1046,6 +1124,10 @@ function main() {
       console.log('usage: codex-rpc [start|run|stop|uninstall|logs|demo|set <state>|status|doctor|setup|clear]');
       console.log('  codex-rpc            start in the background (auto-starts at login on macOS/Windows)');
       console.log('  codex-rpc run --dry  foreground, log states without Discord');
+      console.log('  codex-rpc --private     hide session details (default; saved for background runs)');
+      console.log('  codex-rpc --no-private  share session details (saved for background runs)');
+      console.log('  run/demo/set/status accept --private or --no-private for that invocation');
+      console.log('  codex-rpc setup --private  save private mode without starting the daemon');
       break;
     default:
       console.log('usage: codex-rpc [start|run|stop|uninstall|logs|demo|set <state>|status|doctor|setup|clear]');
