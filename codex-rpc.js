@@ -86,11 +86,32 @@ const DEFAULTS = {
 
 const CONFIG_PATH = path.join(os.homedir(), '.codex-rpc.json');
 
+/** Saved settings, {} when there is no file yet. Throws when the file cannot be used. */
+function readConfigFile() {
+  let raw;
+  try { raw = fs.readFileSync(CONFIG_PATH, 'utf8'); } catch (err) {
+    if (err.code === 'ENOENT') return {};
+    throw new Error(`cannot read ${CONFIG_PATH}: ${err.message}`);
+  }
+  let saved;
+  try { saved = JSON.parse(raw.replace(/^\uFEFF/, '')); } catch (err) {   // Notepad adds a BOM
+    throw new Error(`${CONFIG_PATH} is not valid JSON: ${err.message}`);
+  }
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
+    throw new Error(`${CONFIG_PATH} must hold a JSON object`);
+  }
+  return saved;
+}
+
 function loadConfig(argv) {
-  let cfg = { ...DEFAULTS };
-  try {
-    cfg = { ...cfg, ...JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')) };
-  } catch { /* no config yet */ }
+  let saved = {};
+  try { saved = readConfigFile(); } catch (err) {
+    console.error(`warning: using default settings (private mode on): ${err.message}`);
+  }
+  const cfg = { ...DEFAULTS, ...saved };
+  // What the background process must be told: it starts without our flags, and at login without
+  // our environment. Privacy flags are saved instead (see runDaemonStart).
+  const passOn = [];
   const take = (flag) => {
     const i = argv.indexOf(flag);
     if (i !== -1 && argv[i + 1] !== undefined) {
@@ -100,14 +121,22 @@ function loadConfig(argv) {
     }
     return undefined;
   };
-  const cid = take('--client-id');
-  if (cid) cfg.clientId = cid;
+  const cid = take('--client-id') || (!saved.clientId && process.env.CODEX_RPC_CLIENT_ID);
+  if (cid) { cfg.clientId = cid; passOn.push('--client-id', cid); }
   const det = take('--details');
-  if (det) cfg.details = det;
-  const home = take('--codex-home');
-  if (home) cfg.codexHome = home;
+  if (det !== undefined) { cfg.details = det; passOn.push('--details', det); }
+  const home = take('--codex-home') || (!saved.codexHome && process.env.CODEX_HOME);
+  if (home) { cfg.codexHome = path.resolve(home); passOn.push('--codex-home', cfg.codexHome); }
   const sleep = take('--sleep-after');
-  if (sleep) cfg.sleepAfterSec = Number(sleep);
+  if (sleep !== undefined) {
+    cfg.sleepAfterSec = Number(sleep);
+    if (!sleep.trim() || !(cfg.sleepAfterSec >= 0)) {
+      console.error(`--sleep-after needs a number of seconds, not "${sleep}"`);
+      process.exit(1);
+    }
+    passOn.push('--sleep-after', sleep);
+  }
+  Object.defineProperty(cfg, 'passOn', { value: passOn });   // not a setting
   for (const arg of argv) {
     if (arg === '--private') cfg.privateMode = true;
     if (arg === '--no-private') cfg.privateMode = false;
@@ -115,9 +144,14 @@ function loadConfig(argv) {
   return cfg;
 }
 
+/** Merge changes into the settings file. Exits rather than overwrite one it could not read. */
 function saveConfig(changes) {
-  let existing = {};
-  try { existing = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')); } catch { /* new */ }
+  let existing;
+  try { existing = readConfigFile(); } catch (err) {
+    console.error(`nothing was saved: ${err.message}`);
+    console.error('fix or delete that file, then run this again');
+    process.exit(1);
+  }
   fs.writeFileSync(CONFIG_PATH, JSON.stringify({ ...existing, ...changes }, null, 2) + '\n');
 }
 
@@ -654,11 +688,11 @@ function runStart(cfg, dry) {
   if (!dry) {
     const existing = trackedPid();
     if (existing && existing !== process.pid) {
-      try {
-        process.kill(existing, 0);
+      if (isOurDaemon(existing) !== false) {
         log(`another codex-rpc daemon is already running (pid ${existing})`);
         return;
-      } catch { removeTrackedPid(existing); }
+      }
+      removeTrackedPid(existing);
     }
     fs.writeFileSync(PID_PATH, `${process.pid}\n`);
     process.on('exit', () => removeTrackedPid(process.pid));
@@ -782,7 +816,7 @@ function installWindowsCommand(self) {
     console.log(`   command: ${commandPath}`);
   } catch (err) {
     console.warn(`warning: could not install the persistent codex-rpc command: ${err.message}`);
-    console.warn('         run: npm install -g codex-rpc');
+    console.warn('         run: npm install -g github:SSHdotCodes/codex-rpc');
   }
 }
 
@@ -792,12 +826,16 @@ function windowsStartupPath() {
     'Programs', 'Startup', 'codex-rpc.vbs');
 }
 
-function installWindowsStartup(self) {
+const xmlText = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+// Windows rules: backslashes count only in front of a quote, so double those and escape the quote.
+const winQuote = (s) => `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+
+function installWindowsStartup(command) {
   const startup = windowsStartupPath();
   if (!startup) return;
   try {
-    const command = `"${process.execPath}" "${self}" run`;
-    const vbsCommand = command.replace(/"/g, '""');
+    const vbsCommand = command.map(winQuote).join(' ').replace(/"/g, '""');
     fs.mkdirSync(path.dirname(startup), { recursive: true });
     fs.writeFileSync(startup,
       `Set shell = CreateObject("WScript.Shell")\r\nshell.Run "${vbsCommand}", 0, False\r\n`);
@@ -819,11 +857,37 @@ function removeTrackedPid(pid = 0) {
   } catch { /* absent or belongs to a newer process */ }
 }
 
+/**
+ * Is this pid a codex-rpc daemon? The pid file outlives a crash or a reboot, and the system then
+ * gives the number to some other program. Returns null when the system would not say.
+ */
+function isOurDaemon(pid) {
+  try { process.kill(pid, 0); } catch (err) {
+    if (err.code !== 'EPERM') return false;   // gone
+  }
+  const [command, args] = process.platform === 'win32'
+    ? ['powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      `(Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}").CommandLine`]]
+    : ['ps', ['-ww', '-o', 'command=', '-p', String(pid)]];
+  let line;
+  try {
+    line = require('child_process').execFileSync(command, args,
+      { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch { return null; }
+  if (!line) return null;
+  return /codex-rpc(\.js)?"?\s+run(\s|$)/.test(line);
+}
+
 function stopTrackedDaemon() {
   const pid = trackedPid();
   if (!pid || pid === process.pid) return false;
+  const ours = isOurDaemon(pid);
+  if (ours === null) {
+    console.warn(`warning: could not tell whether pid ${pid} is codex-rpc, so it was left running`);
+    return false;
+  }
   let stopped = false;
-  try { process.kill(pid); stopped = true; } catch { /* already gone */ }
+  if (ours) try { process.kill(pid); stopped = true; } catch { /* already gone */ }
   removeTrackedPid(pid);
   return stopped;
 }
@@ -863,6 +927,7 @@ function runDaemonStart(cfg, argv) {
     saveConfig({ privateMode: cfg.privateMode });
   }
   const self = stableScriptPath();
+  const command = [process.execPath, self, 'run', ...cfg.passOn];
   // Replacing a foreground/detached daemon must stop its old public presence,
   // including on Linux. macOS restarts through launchctl below.
   if (process.platform !== 'darwin') stopTrackedDaemon();
@@ -870,7 +935,7 @@ function runDaemonStart(cfg, argv) {
     const stopped = stopLegacyWindowsDaemons(self);
     if (stopped) console.log(`   stopped ${stopped} older background instance${stopped === 1 ? '' : 's'}`);
     installWindowsCommand(self);
-    installWindowsStartup(self);
+    installWindowsStartup(command);
   }
   if (process.platform === 'darwin') {
     const uid = process.getuid();
@@ -879,7 +944,7 @@ function runDaemonStart(cfg, argv) {
 <plist version="1.0"><dict>
   <key>Label</key><string>${AGENT_LABEL}</string>
   <key>ProgramArguments</key>
-  <array><string>${process.execPath}</string><string>${self}</string><string>run</string></array>
+  <array>${command.map(a => `<string>${xmlText(a)}</string>`).join('')}</array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>StandardOutPath</key><string>${LOG_PATH}</string>
@@ -903,7 +968,7 @@ function runDaemonStart(cfg, argv) {
   } else {
     // Windows also gets a Startup-folder launcher; other platforms run until reboot.
     const out = fs.openSync(LOG_PATH, 'a');
-    const child = require('child_process').spawn(process.execPath, [self, 'run'],
+    const child = require('child_process').spawn(command[0], command.slice(1),
       { detached: true, stdio: ['ignore', out, out], windowsHide: true });
     fs.writeFileSync(PID_PATH, `${child.pid}\n`);
     child.unref();

@@ -14,7 +14,8 @@ const secret = 'private-project-do-not-publish';
 
 // Run the real CLI with an isolated home, simulated IPC, and controllable
 // timers/process probes. No test can contact Discord or launch a real daemon.
-function cli(t, args, config, platform = 'linux', existingPid = 0) {
+function cli(t, args, config, platform = 'linux', existingPid = 0,
+  { processLine = 'node /home/me/.codex-rpc/codex-rpc.js run', env = {} } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-rpc-test-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const configPath = path.join(home, '.codex-rpc.json');
@@ -45,11 +46,11 @@ function cli(t, args, config, platform = 'linux', existingPid = 0) {
   const proc = new EventEmitter();
   Object.assign(proc, {
     argv: [process.execPath, script, ...args],
-    env: { CODEX_HOME: path.join(home, '.codex'), TMPDIR: home, APPDATA: home },
+    env: { CODEX_HOME: path.join(home, '.codex'), TMPDIR: home, APPDATA: home, ...env },
     execPath: process.execPath, platform, pid: 424242, versions: process.versions,
     getuid: () => 501,
-    kill: pid => {
-      if (pid === existingPid) { commands.push(['kill', pid]); return; }
+    kill: (pid, signal) => {
+      if (pid === existingPid) { if (signal !== 0) commands.push(['kill', pid]); return; }
       throw new Error('no real process');
     },
     exit: () => { throw new Error('simulated exit'); },
@@ -85,6 +86,10 @@ function cli(t, args, config, platform = 'linux', existingPid = 0) {
     },
     execFileSync(command, argv) {
       commands.push([command, ...argv]);
+      if (command === 'ps' || argv.at(-1).includes('ProcessId = ')) {
+        if (processLine === null) throw new Error('no process list');
+        return `${processLine}\n`;
+      }
       return argv[0] === 'prefix' ? path.join(home, 'npm-global') : '';
     },
     execSync() { throw new Error('unexpected shell execution'); },
@@ -338,4 +343,78 @@ test('display preferences still work in private mode', t => {
   assert.equal(activity.assets.small_image, undefined);
   assert.equal(activity.assets.large_image, 'custom-thinking');
   assert.doesNotMatch(JSON.stringify(activity), /private-project|secret-custom-details/);
+});
+
+const launched = app => app.commands.find(c => c[0] === process.execPath && c[2] === 'run');
+const killed = app => app.commands.some(c => c[0] === 'kill');
+
+test('a settings file with a typo is reported and never overwritten', t => {
+  for (const config of ['{"details": "mine",}', '[]', 'null', '']) {
+    for (const args of [['--private'], ['--no-private'], ['setup', '--client-id', '1']]) {
+      const app = cli(t, args, config);
+      assert.equal(fs.readFileSync(app.configPath, 'utf8'), config);
+      assert.match(app.logs.join('\n'), /nothing was saved/);
+      assert.equal(launched(app), undefined);
+    }
+  }
+  assert.match(cli(t, ['run'], '{broken').logs.join('\n'), /warning: using default settings/);
+});
+
+test('settings saved with a byte order mark still count', t => {
+  const app = cli(t, ['--private'], '\uFEFF{"details": "mine", "privateMode": false}');
+  assert.deepEqual(JSON.parse(fs.readFileSync(app.configPath)), { details: 'mine', privateMode: true });
+});
+
+test('a leftover pid never stops an unrelated program or blocks a new daemon', t => {
+  for (const platform of ['linux', 'win32']) {
+    for (const processLine of ['vim codex-rpc.js', '/usr/bin/postgres -D /data', 'node other.js run']) {
+      const app = cli(t, ['start'], {}, platform, 424240, { processLine });
+      assert.equal(killed(app), false, processLine);
+      assert.ok(launched(app));
+      const run = cli(t, ['run'], {}, platform, 424240, { processLine });
+      assert.equal(fs.readFileSync(path.join(run.home, '.codex-rpc.pid'), 'utf8').trim(), '424242');
+      assert.equal(killed(cli(t, ['stop'], {}, platform, 424240, { processLine })), false);
+    }
+    for (const processLine of ['node /usr/local/bin/codex-rpc run',
+      '"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\me\\.codex-rpc\\codex-rpc.js" run --details x']) {
+      assert.ok(killed(cli(t, ['stop'], {}, platform, 424240, { processLine })), processLine);
+      const run = cli(t, ['run'], {}, platform, 424240, { processLine });
+      assert.match(run.logs.join('\n'), /already running \(pid 424240\)/);
+    }
+    const unknown = cli(t, ['stop'], {}, platform, 424240, { processLine: null });
+    assert.equal(killed(unknown), false);
+    assert.match(unknown.logs.join('\n'), /could not tell/);
+  }
+});
+
+test('the background process gets the flags and environment it was started with', t => {
+  const flags = ['--client-id', '42', '--details', 'R&D "now"', '--codex-home', '/data/my codex', '--sleep-after', '60'];
+  const wanted = ['run', ...flags];
+  const linux = cli(t, ['start', ...flags]);
+  assert.deepEqual(launched(linux).slice(2), wanted);
+  assert.deepEqual(JSON.parse(vm.runInContext(
+    `JSON.stringify((c => [c.clientId, c.details, c.codexHome, c.sleepAfterSec])(loadConfig(${JSON.stringify(flags)})))`,
+    linux.context)), ['42', 'R&D "now"', '/data/my codex', 60]);
+
+  const mac = cli(t, flags, undefined, 'darwin');
+  const plist = fs.readFileSync(path.join(mac.home, 'Library/LaunchAgents/codes.ssh.codex-rpc.plist'), 'utf8');
+  const args = /<array>(.*)<\/array>/.exec(plist)[1].split(/<\/?string>/).filter(Boolean);
+  assert.deepEqual(args.slice(2), wanted.map(a => a.replace('&', '&amp;')));
+
+  const win = cli(t, flags, undefined, 'win32');
+  const vbs = fs.readFileSync(path.join(win.home, 'Microsoft/Windows/Start Menu/Programs/Startup/codex-rpc.vbs'), 'utf8');
+  assert.ok(vbs.includes(String.raw`""--details"" ""R&D \""now\"""" ""--codex-home"" ""/data/my codex""`), vbs);
+
+  const fromEnv = cli(t, ['start'], {}, 'linux', 0, { env: { CODEX_HOME: '/data/codex', CODEX_RPC_CLIENT_ID: '7' } });
+  assert.deepEqual(launched(fromEnv).slice(2), ['run', '--client-id', '7', '--codex-home', '/data/codex']);
+  const saved = cli(t, ['start'], { codexHome: '/saved', clientId: '8' }, 'linux', 0, { env: { CODEX_RPC_CLIENT_ID: '7' } });
+  assert.deepEqual(launched(saved).slice(2), ['run'], 'saved settings still win over the environment');
+});
+
+test('a sleep time that is not a number is refused', t => {
+  for (const value of ['soon', '', '-1']) {
+    const app = cli(t, ['start', '--sleep-after', value]);
+    assert.match(app.logs.join('\n'), /needs a number of seconds/);
+    assert.equal(launched(app), undefined);
+  }
 });

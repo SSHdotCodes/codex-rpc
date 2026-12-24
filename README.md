@@ -146,6 +146,9 @@ its own.
 
 Flags: `--private`, `--no-private`, `--client-id`, `--details "<second line>"`,
 `--codex-home`, `--sleep-after <sec>`, `--dry` (no Discord, log output only).
+Starting with `codex-rpc` hands these flags, and `CODEX_HOME` and
+`CODEX_RPC_CLIENT_ID`, to the background process and to its start at login.
+They last until the next `codex-rpc`; put them in the file below to keep them.
 With private mode off, the card's second line is `details · project · model`
 (details empty by default). The "Playing X" headline is the Discord app name,
 not `details`.
